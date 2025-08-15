@@ -36,6 +36,7 @@ class API:
         # Modification for validation
         self.val_mains = []
         self.val_submeters = []
+        self.metrics = params.get("test", {}).get("metrics", [])
         self.val_metrics = params.get("val_metrics", self.metrics)
         # temporal split control (off by default to avoid breaking old configs)
         split_cfg = params.get("temporal_split", {})
