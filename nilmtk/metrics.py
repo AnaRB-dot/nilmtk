@@ -34,13 +34,17 @@ Functions
 
 '''
 
-import numpy as np
-import pandas as pd
 import math
 from warnings import warn
-from .metergroup import MeterGroup
-from .metergroup import iterate_through_submeters_of_two_metergroups
+
+import numpy as np
+import pandas as pd
+
+from typing import Callable, Optional
+
 from .electric import align_two_meters
+from .metergroup import (MeterGroup,
+                         iterate_through_submeters_of_two_metergroups)
 
 
 def error_in_assigned_energy(predictions, ground_truth):
@@ -245,6 +249,283 @@ def f1_score(predictions, ground_truth):
 
     return pd.Series(f1_scores)
 
+def sum_absolute_error(predictions, ground_truth):
+    """Compute the sum of absolute error (SAE) for each appliance.
+
+    The SAE is defined in the NILM literature as the normalised absolute
+    difference between the actual energy consumed and the predicted
+    energy consumed for an appliance【459102480518500†L2306-L2311】.
+    Mathematically,
+
+    .. math::
+        SAE^{(n)} = \frac{\left| \sum_t y_t^{(n)} - \sum_t \hat{y}_t^{(n)} \right|}{\sum_t y_t^{(n)}}
+
+    Parameters
+    ----------
+    predictions, ground_truth : nilmtk.MeterGroup
+
+    Returns
+    -------
+    pd.Series
+        A Series indexed by meter instance where each value is the SAE for
+        that appliance.  If the ground truth energy for an appliance is zero,
+        the corresponding SAE is returned as NaN to avoid division by zero.
+    """
+    sae = {}
+    both_sets_of_meters = iterate_through_submeters_of_two_metergroups(
+        predictions, ground_truth)
+    for pred_meter, ground_truth_meter in both_sets_of_meters:
+        sections = pred_meter.good_sections()
+        gt_energy = ground_truth_meter.total_energy(sections=sections)
+        pred_energy = pred_meter.total_energy(sections=sections)
+        if gt_energy == 0:
+            sae_value = np.nan
+        else:
+            sae_value = abs(gt_energy - pred_energy) / gt_energy
+        sae[pred_meter.instance()] = sae_value
+    return pd.Series(sae)
+
+def disaggregation_error(predictions, ground_truth):
+    """Compute the disaggregation error (DE).
+
+    The disaggregation error provides a single scalar measure of the
+    discrepancy between the predicted and ground‑truth power across all
+    appliances.  It is defined as half of the squared L2 norm of the
+    error aggregated over all appliances and time steps【459102480518500†L2360-L2367】:
+
+    .. math::
+        DE = \sum_{n=1}^N \frac{1}{2} \left\| y^{(n)} - \hat{y}^{(n)} \right\|_2^2
+
+    where :math:`y^{(n)}` and :math:`\hat{y}^{(n)}` are vectors of ground
+    truth and predicted power for appliance :math:`n` over time.
+
+    Parameters
+    ----------
+    predictions, ground_truth : nilmtk.MeterGroup
+
+    Returns
+    -------
+    float
+        The total disaggregation error.  A lower value indicates a
+        better disaggregation performance.
+    """
+    total_error = 0.0
+    both_sets_of_meters = iterate_through_submeters_of_two_metergroups(
+        predictions, ground_truth)
+    for pred_meter, ground_truth_meter in both_sets_of_meters:
+        sum_sq_diff = 0.0
+        for aligned_meters_chunk in align_two_meters(pred_meter, ground_truth_meter):
+            diff = aligned_meters_chunk.iloc[:, 0] - aligned_meters_chunk.iloc[:, 1]
+            diff.dropna(inplace=True)
+            sum_sq_diff += (diff ** 2).sum()
+        # accumulate half of the squared L2 norm
+        total_error += 0.5 * sum_sq_diff
+    return total_error
+
+def estimation_accuracy(predictions, ground_truth):
+    """Compute the estimation accuracy (EACC) over all appliances.
+
+    Estimation accuracy is a normalised metric that maps the aggregate
+    absolute prediction error to an accuracy score【459102480518500†L2338-L2346】.  It is defined as:
+
+    .. math::
+        EACC = 1 - \frac{\sum_{t=1}^T \sum_{n=1}^N |y_t^{(n)} - \hat{y}_t^{(n)}|}{2 \sum_{t=1}^T \sum_{n=1}^N |y_t^{(n)}|}
+
+    Parameters
+    ----------
+    predictions, ground_truth : nilmtk.MeterGroup
+
+    Returns
+    -------
+    float
+        The estimation accuracy across all appliances.  Values close to 1
+        indicate high accuracy, while values close to 0 indicate poor
+        performance.  If no ground truth energy is present the metric
+        returns NaN.
+    """
+    total_abs_diff = 0.0
+    sum_gt_abs = 0.0
+    both_sets_of_meters = iterate_through_submeters_of_two_metergroups(
+        predictions, ground_truth)
+    for pred_meter, ground_truth_meter in both_sets_of_meters:
+        for aligned_meters_chunk in align_two_meters(pred_meter, ground_truth_meter):
+            diff = aligned_meters_chunk.iloc[:, 0] - aligned_meters_chunk.iloc[:, 1]
+            diff.dropna(inplace=True)
+            total_abs_diff += abs(diff).sum()
+            sum_gt_abs += abs(aligned_meters_chunk.iloc[:, 1]).sum()
+    if sum_gt_abs == 0:
+        return np.nan
+    return 1 - (total_abs_diff / (2 * sum_gt_abs))
+
+
+def estimation_accuracy_per_meter(predictions, ground_truth):
+    """Compute the estimation accuracy (device level) for each appliance.
+
+    This variant of the estimation accuracy metric measures the
+    disaggregation accuracy on a per‑appliance basis【459102480518500†L2351-L2359】.  It is
+    defined as:
+
+    .. math::
+        EACC^{(n)} = 1 - \frac{\sum_{t=1}^T |y_t^{(n)} - \hat{y}_t^{(n)}|}{2 \sum_{t=1}^T |y_t^{(n)}|}
+
+    Parameters
+    ----------
+    predictions, ground_truth : nilmtk.MeterGroup
+
+    Returns
+    -------
+    pd.Series
+        A Series indexed by meter instance where each value is the
+        estimation accuracy for that appliance.  If an appliance has
+        zero ground truth energy the corresponding entry is NaN.
+    """
+    eacc = {}
+    both_sets_of_meters = iterate_through_submeters_of_two_metergroups(
+        predictions, ground_truth)
+    for pred_meter, ground_truth_meter in both_sets_of_meters:
+        total_abs_diff = 0.0
+        sum_gt_abs = 0.0
+        for aligned_meters_chunk in align_two_meters(pred_meter, ground_truth_meter):
+            diff = aligned_meters_chunk.iloc[:, 0] - aligned_meters_chunk.iloc[:, 1]
+            diff.dropna(inplace=True)
+            total_abs_diff += abs(diff).sum()
+            sum_gt_abs += abs(aligned_meters_chunk.iloc[:, 1]).sum()
+        if sum_gt_abs == 0:
+            eacc_value = np.nan
+        else:
+            eacc_value = 1 - (total_abs_diff / (2 * sum_gt_abs))
+        eacc[pred_meter.instance()] = eacc_value
+    return pd.Series(eacc)
+
+def user_defined_metric(
+    predictions,
+    ground_truth,
+    func: Callable[[pd.Series, pd.Series], float],
+    align_on: str = "power",
+    per_meter: bool = True,
+    concat_chunks: bool = True,
+    **kwargs
+):
+    """
+    Apply a user-supplied metric to aligned prediction & ground-truth data.
+
+    Parameters
+    ----------
+    predictions, ground_truth : nilmtk.MeterGroup
+        As in the other metrics: both should contain the *same* set of submeters.
+    func : callable
+        A function with signature `func(y_pred: pd.Series, y_true: pd.Series, **kwargs) -> float`
+        returning a single scalar for the inputs provided. It will be called either:
+          * once per meter (per_meter=True), or
+          * once over all meters concatenated together (per_meter=False).
+        The Series passed in are *time-aligned* and have NaNs dropped.
+    align_on : {"power", "when_on"}, default "power"
+        Alignment mode: use raw power ("power", the default) or on/off states ("when_on"),
+        mirroring how other NILMTK metrics call `align_two_meters`.
+    per_meter : bool, default True
+        If True, returns a `pd.Series` with one scalar per meter instance.
+        If False, concatenates *all* meters' aligned data and returns a single float.
+    concat_chunks : bool, default True
+        If True, concatenates all aligned chunks for a meter before calling `func`.
+        If False, calls `func` on each chunk and returns a length-weighted average.
+    **kwargs :
+        Extra keyword arguments forwarded to `func`.
+
+    Returns
+    -------
+    pd.Series or float
+        Per-meter Series (per_meter=True) or a single float (per_meter=False).
+
+    Notes
+    -----
+    * If no aligned samples exist for a meter (or overall), returns NaN for that entry.
+    * This keeps the same alignment & iteration strategy used in built-in metrics.
+    """
+    # choose alignment mode
+    align_kind = None if align_on == "power" else "when_on"
+
+    # per-meter computation
+    if per_meter:
+        results = {}
+        both_sets = iterate_through_submeters_of_two_metergroups(predictions, ground_truth)
+        for pred_meter, gt_meter in both_sets:
+            preds_list, gts_list, lens_list = [], [], []
+            for aligned_chunk in align_two_meters(pred_meter, gt_meter, align_kind):
+                # columns: [pred, gt] in that order
+                chunk = aligned_chunk.iloc[:, [0, 1]].dropna()
+                if len(chunk) == 0:
+                    continue
+                preds_list.append(chunk.iloc[:, 0])
+                gts_list.append(chunk.iloc[:, 1])
+                lens_list.append(len(chunk))
+
+            if not preds_list:
+                results[pred_meter.instance()] = np.nan
+                continue
+
+            if concat_chunks:
+                y_pred = pd.concat(preds_list)
+                y_true = pd.concat(gts_list)
+                try:
+                    results[pred_meter.instance()] = func(y_pred, y_true, **kwargs)
+                except Exception as e:
+                    warn(f"user_defined_metric(func=...) raised {e} for meter {pred_meter}.")
+                    results[pred_meter.instance()] = np.nan
+            else:
+                # length-weighted average of chunk-level scores
+                scores = []
+                for p, g, L in zip(preds_list, gts_list, lens_list):
+                    try:
+                        s = func(p, g, **kwargs)
+                        scores.append((s, L))
+                    except Exception as e:
+                        warn(f"user_defined_metric(func=...) raised {e} on a chunk for meter {pred_meter}.")
+                if not scores:
+                    results[pred_meter.instance()] = np.nan
+                else:
+                    total_L = sum(L for _, L in scores)
+                    results[pred_meter.instance()] = sum(s * L for s, L in scores) / total_L
+
+        return pd.Series(results)
+
+    # aggregate across all meters (single scalar)
+    else:
+        preds_all, gts_all = [], []
+        both_sets = iterate_through_submeters_of_two_metergroups(predictions, ground_truth)
+        for pred_meter, gt_meter in both_sets:
+            for aligned_chunk in align_two_meters(pred_meter, gt_meter, align_kind):
+                chunk = aligned_chunk.iloc[:, [0, 1]].dropna()
+                if len(chunk) == 0:
+                    continue
+                preds_all.append(chunk.iloc[:, 0])
+                gts_all.append(chunk.iloc[:, 1])
+
+        if not preds_all:
+            return np.nan
+
+        y_pred = pd.concat(preds_all) if concat_chunks else preds_all
+        y_true = pd.concat(gts_all) if concat_chunks else gts_all
+
+        # In aggregate mode we still expect `func` to accept Series; if the user
+        # wants to handle lists of chunks, they can pass concat_chunks=False and
+        # write `func` to accept lists (documented here for flexibility).
+        try:
+            if concat_chunks:
+                return func(y_pred, y_true, **kwargs)
+            else:
+                # If concat_chunks=False, try to reduce by length-weighted averaging
+                # using the user function per chunk.
+                scores, lens = [], []
+                for p, g in zip(y_pred, y_true):  # lists of Series
+                    s = func(p, g, **kwargs)
+                    scores.append(s)
+                    lens.append(len(p))
+                return (np.dot(scores, lens) / np.sum(lens)) if np.sum(lens) > 0 else np.nan
+        except Exception as e:
+            warn(f"user_defined_metric(func=...) raised {e} in aggregate mode.")
+            return np.nan
+
+
 
 ##### FUNCTIONS BELOW THIS LINE HAVE NOT YET BEEN CONVERTED TO NILMTK v0.2 #####
 
@@ -418,5 +699,7 @@ def hamming_loss(predicted_state, ground_truth_state):
     xors = np.sum((predicted_state.values != ground_truth_state.values),
                   axis=1) / num_appliances
 
+    return np.mean(xors)
+"""
     return np.mean(xors)
 """
